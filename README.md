@@ -2,24 +2,20 @@
 
 **Self-hosted, real-time *speech-to-speech* translation for movies and live TV — powered by your own GPU.**
 
-Watch foreign-language content dubbed into your language **live**, **without relying on subtitles**: the original speech is transcribed, translated, and re-spoken in your language, played in place of (or over) the original audio. Player-agnostic.
+Watch foreign-language content dubbed into your language **live**, **without relying on subtitles**: the original speech is transcribed, translated, and re-spoken in your language — ideally with **a different voice per speaker** — and played in place of (or over) the original audio. Player-agnostic.
 
-> Status: **concept + validated pipeline**. The core inference pipeline is measured and works far faster than real time (see [Measured performance](#measured-performance)); the orchestration/sync layer is the active work.
+> Status: **concept + validated pipeline**. STT + translation + TTS are measured and run far faster than real time; speaker-aware multi-voice dubbing and A/V sync are the active work.
 
 ---
 
 ## Why another one?
 
-Most existing player-side translators (see [Prior art](#prior-art)) do one or both of:
-
-- run Whisper **locally inside the player** (CPU/iGPU bound, competes with playback), and
-- produce **subtitles only**.
-
-`movie-translator` is different on purpose:
+Most existing player-side translators (see [Prior art](#prior-art)) run Whisper **locally inside the player** and produce **subtitles only**. `movie-translator` is different on purpose:
 
 - **Speech-to-speech**, not subtitles — you *hear* the translation. Subtitles are optional.
+- **Multi-voice** — speaker diarization assigns a distinct voice to each character.
 - **Offloaded to a dedicated GPU inference server** over a tiny HTTP API, so the player machine stays light and any player works.
-- **Two operating modes**: perfectly-synced **batch dubbing** for files, and **buffered live** dubbing for streams/TV.
+- **Uses the best available source of truth** — if the file already ships an accurate subtitle track, use *that* as the translation (perfect wording + timing); otherwise fall back to STT + machine translation.
 
 ---
 
@@ -28,55 +24,62 @@ Most existing player-side translators (see [Prior art](#prior-art)) do one or bo
 ```
                         ┌──────────────────────────────────────────────┐
                         │            GPU inference server               │
-   audio (16 kHz PCM)   │   /stt    faster-whisper (medium, int8)  STT  │
-  ───────────────────►  │   /translate   NLLB-200            translation│
-                        │   /tts    Piper                           TTS │
-   ◄───────────────────  │   returns text + word timestamps / WAV       │
-       German audio      └──────────────────────────────────────────────┘
+   audio (16 kHz PCM)   │   /stt       faster-whisper (medium, int8)    │
+  ───────────────────►  │   /translate NLLB-200                         │
+                        │   /tts       Piper (multi-speaker)            │
+   ◄───────────────────  │   + speaker embeddings (Resemblyzer)         │
+   German audio (voices) └──────────────────────────────────────────────┘
             ▲
             │  HTTP (LAN)
 ┌───────────┴───────────────────────────────────────────────┐
 │ Orchestrator (runs next to the source, player-agnostic)    │
-│  ffmpeg → segment (VAD) → /stt → /translate → /tts          │
-│  → place each clip on a timeline → mux (batch) / play (live)│
+│  ffmpeg → segment → [subs OR stt] → translate → diarize     │
+│  → per-speaker TTS → place on timeline → mux/play           │
 └────────────────────────────────────────────────────────────┘
 ```
 
-**Inference server** — three tiny stateless endpoints on the GPU box:
-
-| Endpoint | Model | Purpose |
+| Component | Model | Purpose |
 |---|---|---|
-| `POST /stt?lang=xx` (raw PCM) | faster-whisper `medium`, CUDA int8, `word_timestamps=True` | speech → text (+ timestamps) |
-| `POST /translate` `{text,from,to}` | NLLB-200 | text → text |
-| `POST /tts` `{text,lang}` | Piper | text → WAV |
-
-**Orchestrator** — pulls audio with `ffmpeg`, drives the three endpoints, and assembles a target-language audio track. Deliberately decoupled so the player is irrelevant (mpv, VLC, Kodi, a muxed file, …).
+| STT | faster-whisper `medium`, CUDA int8, `word_timestamps=True` | speech → text (+ timestamps) |
+| Translation | NLLB-200-distilled-600M | text → text |
+| TTS | Piper (multi-speaker, e.g. `de_DE-mls`) | text → speech, selectable voice |
+| Diarization | Resemblyzer d-vectors + clustering | who speaks when → voice assignment |
 
 ### Modes
 
-- **Batch (files)** — transcribe the whole title, translate, synthesize, and lay each TTS clip on a silent track anchored to the **source timestamps**, then **mux** it back as an alternative audio track. Result: perfect sync, zero lag, plays in any player. Recommended for comfort.
-- **Live (streams / TV)** — VAD-segmented streaming with a small buffer (~6–8 s). Inherently laggy but usable for news/live content.
+- **Batch (files)** — process the whole title, lay each TTS clip on a silent track anchored to source timestamps, **mux** it back as an alternative audio track. Perfect sync, zero lag, plays anywhere.
+- **Live (streams / TV)** — VAD-segmented streaming with a small buffer (~6–8 s). Laggier but usable for news/live.
+
+### Translation source: reuse existing subtitles
+
+Many releases already ship a **professionally translated subtitle track** with exact timings. When present, the orchestrator uses **that text (and its timestamps)** as the dub source — better wording than machine translation and perfect timing — and only needs **diarization + TTS**. STT + NLLB is the fallback for content without target-language subtitles.
+
+### Voices & speaker diarization
+
+To avoid a single monotone narrator, the pipeline detects **speaker turns** and gives each speaker a **distinct voice**:
+
+- **Lightweight, no gated models/tokens:** slice each line's audio, compute a **Resemblyzer** speaker embedding, and cluster (agglomerative, cosine). Optional upgrade: `pyannote.audio` for higher-quality diarization.
+- **Voice bank from one model:** a multi-speaker Piper model such as **`de_DE-mls` exposes 236 speaker IDs** — pick one per cluster to get many clearly-different voices from a single model (plus separate voices like a neutral and an *emotional* Thorsten).
 
 ---
 
 ## Measured performance
 
-Reference GPU: **NVIDIA Tesla P4 (8 GB)** — a modest, cheap inference card. Real numbers from a 180 s movie clip (English → German):
+Reference GPU: **NVIDIA Tesla P4 (8 GB), driver 580.x, 75 W cap.** Real numbers, English → German.
 
-| Stage | Model | Speed | Real-time factor |
-|---|---|---|---|
-| STT | Whisper medium (int8) | 6.0 s for 180 s audio | **0.033** |
-| Translation | NLLB-200 | ~0.4–0.5 s / sentence | — |
-| TTS | Piper | 0.08 s → 2.9 s of speech | **~0.03** |
-| **End-to-end** | STT + sentence-wise MT | **11.2 s for 180 s** | **0.062** |
+| Stage | Model | Speed |
+|---|---|---|
+| STT (180 s clip) | Whisper medium (int8) | 6.0 s → **RTF 0.033** |
+| Translation | NLLB-200 | ~0.4–0.5 s / sentence |
+| TTS | Piper | 0.08 s → 2.9 s speech (**RTF ~0.03**) |
+| Diarization (70 lines / 5 min) | Resemblyzer d-vectors + clustering | **~8.6 s** |
+| **End-to-end** (STT + sentence-wise MT, 180 s) | | **11.2 s → RTF 0.062** |
 
-→ **~16× faster than real time** on an 8 GB card. Compute is *not* the bottleneck — even a single modest GPU has huge headroom. Translation quality (NLLB) landed very close to professional subtitles on the test clip.
+→ **~16× faster than real time** on a modest 8 GB card. Compute is *not* the bottleneck.
 
-### GPU footprint
+### GPU footprint & load
 
-Reference card: **NVIDIA Tesla P4 — 7680 MiB (8 GB), driver 580.x, 75 W power cap.**
-
-The **entire** speech-to-speech stack (STT + MT + TTS, all models resident) fits in one process:
+The **entire** speech-to-speech stack (STT + MT + TTS, all resident) fits in one process:
 
 | Component | Model | VRAM |
 |---|---|---|
@@ -86,29 +89,23 @@ The **entire** speech-to-speech stack (STT + MT + TTS, all models resident) fits
 | **Full stack** | | **≈ 3.45 GB** |
 | **Free on an 8 GB card** | | **≈ 4.14 GB** |
 
-Runtime telemetry (measured):
-
-| Metric | Idle | During STT |
+| Metric | Idle | Under load |
 |---|---|---|
-| GPU utilization | 0 % | **98 %** (bursts) |
+| GPU utilization | 0 % | **98–99 %** (STT bursts) |
 | Power draw | ~26 W | ~50 W (of 75 W cap) |
-| Temperature | ~77 °C | ~84 °C |
-| VRAM used / total | 3457 / 7680 MiB | ~3536 / 7680 MiB |
-| Single STT call | — | ~1.25 s |
+| Temperature | ~77 °C | ~84–88 °C |
+| VRAM used / total | 3457 / 7680 MiB | ~3540 / 7680 MiB |
 
-**Takeaway:** the whole pipeline runs on a cheap, low-power 8 GB inference card and still leaves ~4 GB free — enough to co-host a small LLM or share the card with other workloads (with scheduling).
+**Takeaway:** runs on a cheap, low-power 8 GB inference card with ~4 GB to spare — enough to co-host a small LLM or share the card with other workloads (with scheduling).
 
 ---
 
 ## The hard part: synchronization
 
-Speech-to-speech dubbing is not a throughput problem, it's a **timing** problem:
+Speech-to-speech is a **timing** problem, not a throughput one:
 
-1. **Timestamps** — Whisper already computes word/segment timestamps; the pipeline must expose and use them to anchor each translated clip to *when it was said*.
-2. **Length mismatch** — the translation is usually a *different duration* than the original line (German is often longer than English). Strategies:
-   - anchor each clip to its source start time (accept small gaps/overlaps),
-   - optional time-stretch (tempo change) of the TTS to fit the slot,
-   - sentence-merging / pause-aware segmentation.
+1. **Timestamps** — anchor each translated line to *when it was said* (from subtitles or Whisper word timestamps).
+2. **Length mismatch** — the translation is usually a different duration than the original line. Strategies: source-anchored placement, optional **TTS time-stretch** (`atempo`/rubberband) to fit the slot, sentence-merging.
 3. **Live buffering** — trade latency vs. stability with a fixed delay window.
 
 ---
@@ -122,20 +119,23 @@ Others who have attempted in-player transcription/translation (mostly **subtitle
 - **[luukhd2/VLC-player-with-generated-captions](https://github.com/luukhd2/VLC-player-with-generated-captions)** — Python player, Whisper + googletrans, 100+ languages.
 - **[nopium/vlc-trans-lua](https://github.com/nopium/vlc-trans-lua)** — VLC Lua extension that translates *existing* subtitles live (no STT).
 - **[KazKozDev/live-translation](https://github.com/KazKozDev/live-translation)** — local, real-time system-audio captioner + translator with a glass overlay (not VLC-bound).
-- **VLC 4.0** — VideoLAN is adding **built-in** offline AI subtitles + real-time translation (demoed at CES 2025, Whisper-based, local). See coverage: [gHacks](https://www.ghacks.net/2025/01/13/vlc-to-add-support-for-offline-ai-subtitles-and-translations/).
+- **VLC 4.0** — VideoLAN is adding **built-in** offline AI subtitles + real-time translation (demoed at CES 2025, Whisper-based, local). See [gHacks](https://www.ghacks.net/2025/01/13/vlc-to-add-support-for-offline-ai-subtitles-and-translations/).
 
-**How `movie-translator` differs:** dedicated **remote GPU** inference (not player-CPU), **speech-to-speech** output (not just subtitles), and a **batch-dub** path that produces a perfectly-synced alternative audio track playable anywhere.
+**How `movie-translator` differs:** dedicated **remote GPU** inference (not player-CPU), **speech-to-speech** output with **per-speaker voices** (not just subtitles), a **subtitle-reuse** path for professional-quality wording, and a **batch-dub** path that produces a perfectly-synced alternative audio track playable anywhere.
 
 ---
 
 ## Roadmap
 
-- [ ] Expose Whisper **timestamps** from the inference server (`/stt` → text + segment times), non-breaking.
-- [ ] **Batch dubber**: file → target-language audio track → mux → play (reference: full-length movie).
-- [ ] Sync strategies: source-anchored placement, optional TTS time-stretch.
+- [x] Inference server: `/stt` + `/translate` + `/tts` (faster-whisper + NLLB-200 + Piper).
+- [x] Validate end-to-end pipeline & performance (~16× real time on a Tesla P4).
+- [x] Batch dub proof-of-concept (file → target-language audio track → mux → play).
+- [x] Speaker diarization (Resemblyzer d-vectors + clustering) → multi-voice.
+- [ ] Expose Whisper **timestamps** from `/stt` (non-breaking).
+- [ ] Sync polish: source-anchored placement + TTS time-stretch.
+- [ ] Subtitle-reuse path as first-class translation source.
 - [ ] **Live** mode: VAD streaming + buffer for TV/streams.
-- [ ] GPU scheduling (share a single card with other workloads).
-- [ ] Optional subtitle output alongside audio.
+- [ ] GPU scheduling (share one card with other workloads).
 
 ---
 
