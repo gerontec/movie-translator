@@ -72,6 +72,32 @@ Reference GPU: **NVIDIA Tesla P4 (8 GB)** — a modest, cheap inference card. Re
 
 → **~16× faster than real time** on an 8 GB card. Compute is *not* the bottleneck — even a single modest GPU has huge headroom. Translation quality (NLLB) landed very close to professional subtitles on the test clip.
 
+### GPU footprint
+
+Reference card: **NVIDIA Tesla P4 — 7680 MiB (8 GB), driver 580.x, 75 W power cap.**
+
+The **entire** speech-to-speech stack (STT + MT + TTS, all models resident) fits in one process:
+
+| Component | Model | VRAM |
+|---|---|---|
+| STT | Whisper `medium` (int8) | ~1.0 GB |
+| Translation | NLLB-200-distilled-600M | 2.35 GB |
+| TTS | Piper (multi-voice) | small |
+| **Full stack** | | **≈ 3.45 GB** |
+| **Free on an 8 GB card** | | **≈ 4.14 GB** |
+
+Runtime telemetry (measured):
+
+| Metric | Idle | During STT |
+|---|---|---|
+| GPU utilization | 0 % | **98 %** (bursts) |
+| Power draw | ~26 W | ~50 W (of 75 W cap) |
+| Temperature | ~77 °C | ~84 °C |
+| VRAM used / total | 3457 / 7680 MiB | ~3536 / 7680 MiB |
+| Single STT call | — | ~1.25 s |
+
+**Takeaway:** the whole pipeline runs on a cheap, low-power 8 GB inference card and still leaves ~4 GB free — enough to co-host a small LLM or share the card with other workloads (with scheduling).
+
 ---
 
 ## The hard part: synchronization
