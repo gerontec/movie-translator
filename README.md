@@ -136,6 +136,7 @@ Others who have attempted in-player transcription/translation (mostly **subtitle
 - [ ] Subtitle-reuse path as first-class translation source.
 - [ ] **Live** mode: VAD streaming + buffer for TV/streams.
 - [ ] GPU scheduling (share one card with other workloads).
+- [x] **Subtitle-only mode** (`subtitle_only.py`): transcribe → translate → embed a soft or burned target-language subtitle track, no dubbing. Reuses faster-whisper + NLLB, no token.
 
 ---
 
