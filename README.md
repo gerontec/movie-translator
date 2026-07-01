@@ -125,6 +125,14 @@ Others who have attempted in-player transcription/translation (mostly **subtitle
 
 ---
 
+## Usage
+
+Three entry points — see **[USAGE.md](USAGE.md)** for full options, paths and voice names:
+
+- **`subtitle_only.py`** — subtitles only (transcribe → translate → embed a soft/burned track), no dubbing. Reuses faster-whisper + NLLB, no token.
+- **`dub_film.sh`** — full multi-voice speech-to-speech dub (pyvideotrans: Whisper + token-free diarization + Edge-TTS). Runs on the GPU host, pauses/restarts other GPU workloads (`trap`), OOM fallback `medium`→`small`.
+- **`dub_notebook.sh`** — run from the notebook: upload the film → dub on the GPU host → download the German multi-voice result. The original film may stay on the notebook.
+
 ## Roadmap
 
 - [x] Inference server: `/stt` + `/translate` + `/tts` (faster-whisper + NLLB-200 + Piper).
